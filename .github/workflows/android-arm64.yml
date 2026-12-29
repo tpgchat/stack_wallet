@@ -1,0 +1,108 @@
+name: Android arm64
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'App version'
+        required: true
+        default: '2.7.1'
+      build_number:
+        description: 'Build number'
+        required: true
+        default: '325'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up signing (Temp Keystore)
+        run: |
+          rm -f android/keystore.jks
+          keytool -genkeypair -noprompt \
+            -keystore android/keystore.jks \
+            -alias upload \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -storepass 123456 \
+            -keypass 123456 \
+            -dname "CN=Stack, OU=Build, O=Stack, L=Unknown, ST=Unknown, C=US"
+          cat > android/key.properties <<EOF
+          storeFile=../keystore.jks
+          storePassword=123456
+          keyPassword=123456
+          keyAlias=upload
+          EOF
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config libssl-dev zlib1g-dev
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.24.13'
+          cache: false
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.1'
+          channel: stable
+
+      - name: Ensure Rust arm64 Android target
+        run: |
+          if command -v rustup >/dev/null 2>&1; then
+            rustup target add aarch64-linux-android || true
+          fi
+
+      - name: Install Android SDK components
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          set +o pipefail
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          set -o pipefail
+          "$SDKMANAGER" "platforms;android-37.0" "build-tools;36.0.0" \
+            "ndk;28.2.13676358" "cmake;3.22.1" > /dev/null
+          ln -sfn "$ANDROID_HOME/platforms/android-37.0" "$ANDROID_HOME/platforms/android-37"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+      - name: Configure app
+        run: |
+          cd scripts
+          echo "yes" | ./build_app.sh \
+            -v "${{ inputs.version }}" \
+            -b "${{ inputs.build_number }}" \
+            -p android -a stack_wallet -d -s
+          ./prebuild.sh
+
+      - name: Get dependencies
+        run: |
+          flutter pub get
+          dart tool/check_native_overrides.dart stack_wallet
+
+      - name: Build arm64-v8a APK
+        run: flutter build apk --release --target-platform android-arm64 --split-per-abi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: stack_wallet-arm64-v8a-${{ inputs.version }}
+          path: build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+          if-no-files-found: error
